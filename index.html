@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mini Flight Sim (Three.js) — Single File Prototype</title>
+  <style>
+    html,body{height:100%;margin:0;background:#87ceeb}
+    canvas{display:block}
+    #overlay{
+      position:fixed;right:12px;top:12px;font-family:system-ui,Segoe UI,Roboto,Arial;color:#fff;background:rgba(0,0,0,0.35);padding:10px;border-radius:8px;backdrop-filter:blur(4px);
+    }
+    #controls{position:fixed;left:12px;top:12px;color:#fff;background:rgba(0,0,0,0.25);padding:10px;border-radius:8px;font-family:system-ui,Segoe UI,Roboto,Arial}
+    .small{font-size:13px;opacity:0.95}
+    #message{position:fixed;left:50%;transform:translateX(-50%);bottom:18px;color:#fff;background:rgba(0,0,0,0.35);padding:8px 14px;border-radius:8px}
+  </style>
+</head>
+<body>
+  <div id="controls">
+    <div class="small"><strong>Mini Flight Sim — Controls</strong></div>
+    <div class="small">W/S: Pitch nose down/up • A/D: Roll left/right • Q/E: Yaw • Up/Down Arrow: Throttle • Space: Flaps (toggle)</div>
+    <div class="small">C: Toggle chase camera • R: Reset • Mouse: look (while holding right button)</div>
+  </div>
+  <div id="overlay">
+    <div><strong>HUD</strong></div>
+    <div id="speed">Speed: 0 m/s</div>
+    <div id="alt">Alt: 0 m</div>
+    <div id="pitch">Pitch: 0°</div>
+    <div id="roll">Roll: 0°</div>
+    <div id="throttle">Throttle: 0%</div>
+  </div>
+  <div id="message">Tip: Run via a local HTTP server (e.g. <code>python -m http.server</code>) to avoid module import restrictions.</div>
+
+  <script type="module">
+    import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.152.2/build/three.module.js';
+    import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.152.2/examples/jsm/controls/OrbitControls.js';
+
+    // Renderer + scene
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+
+    // Basic sky color
+    scene.background = new THREE.Color(0x87ceeb);
+
+    // Camera
+    const camera = new THREE.PerspectiveCamera(60, window.innerWidth/window.innerHeight, 0.1, 10000);
+    camera.position.set(0, 5, -12);
+
+    // Lights
+    const dir = new THREE.DirectionalLight(0xffffff, 1.0);
+    dir.position.set(5,10,2);
+    scene.add(dir);
+    scene.add(new THREE.AmbientLight(0xffffff, 0.35));
+
+    // Ground (simple large plane with grid)
+    const ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(20000, 20000, 32, 32),
+      new THREE.MeshLambertMaterial({color:0x4a7a2b})
+    );
+    ground.rotation.x = -Math.PI/2;
+    scene.add(ground);
+
+    // Simple runway rectangle
+    const runway = new THREE.Mesh(new THREE.BoxGeometry(200,1,20), new THREE.MeshLambertMaterial({color:0x222222}));
+    runway.position.set(0,0.5,0);
+    scene.add(runway);
+
+    // Simple airplane model (no external assets)
+    const planeGroup = new THREE.Group();
+    const fuselage = new THREE.Mesh(new THREE.BoxGeometry(2.6,0.6,0.8), new THREE.MeshPhongMaterial({color:0xd9534f}));
+    fuselage.rotation.z = Math.PI/2;
+    planeGroup.add(fuselage);
+
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(6,0.12,1.6), new THREE.MeshPhongMaterial({color:0xaaaaaa}));
+    wing.position.set(0,0,0);
+    planeGroup.add(wing);
+
+    const tail = new THREE.Mesh(new THREE.BoxGeometry(1,0.12,0.6), new THREE.MeshPhongMaterial({color:0x888888}));
+    tail.position.set(-1.3,0.3,-0.6);
+    tail.scale.set(0.6,1,1);
+    planeGroup.add(tail);
+
+    // propeller
+    const prop = new THREE.Mesh(new THREE.BoxGeometry(0.2,1.8,0.06), new THREE.MeshPhongMaterial({color:0x222222}));
+    prop.position.set(1.5,0,0);
+    prop.rotation.x = Math.PI/2;
+    planeGroup.add(prop);
+
+    scene.add(planeGroup);
+
+    // Flight state (very simplified physics)
+    const state = {
+      position: new THREE.Vector3(0,10,50),
+      velocity: new THREE.Vector3(40,0,0), // forward speed in local X
+      rotation: new THREE.Euler(0, Math.PI/2, 0, 'XYZ'), // we orient plane forward along -Z originally, so adjust
+      angularVelocity: new THREE.Vector3(0,0,0),
+      throttle: 0.6, // 0..1
+      flaps: false,
+    };
+
+    // Physical constants (toy values)
+    const mass = 1200; // kg
+    const wingArea = 16; // m^2
+    const airDensity = 1.225; // kg/m^3
+    const liftCoefBase = 0.8;
+    const dragCoefBase = 0.02;
+    const thrustMax = 4500; // N
+    const gravity = new THREE.Vector3(0,-9.81,0);
+
+    // Controls
+    const key = {};
+    window.addEventListener('keydown', e=>{key[e.code]=true; if(e.code==='KeyR'){ reset() } if(e.code==='KeyC'){ toggleCamera(); } if(e.code==='Space'){ state.flaps=!state.flaps }});
+    window.addEventListener('keyup', e=>{key[e.code]=false});
+
+    // Camera modes
+    let chaseCamera = true;
+    const chaseOffset = new THREE.Vector3(-6,2,0);
+
+    function toggleCamera(){ chaseCamera = !chaseCamera }
+
+    function reset(){
+      state.position.set(0,15,50);
+      state.velocity.set(40,0,0);
+      state.rotation.set(0, Math.PI/2, 0);
+      state.throttle = 0.6;
+    }
+
+    // HUD elements
+    const hud = {
+      speed: document.getElementById('speed'),
+      alt: document.getElementById('alt'),
+      pitch: document.getElementById('pitch'),
+      roll: document.getElementById('roll'),
+      throttle: document.getElementById('throttle')
+    }
+
+    // Helpers
+    function localForwardVector(euler){
+      // aircraft local forward in world space
+      const m = new THREE.Matrix4().makeRotationFromEuler(euler);
+      const f = new THREE.Vector3(1,0,0); // our fuselage forward is local +X
+      return f.applyMatrix4(m).normalize();
+    }
+    function localUpVector(euler){
+      const m = new THREE.Matrix4().makeRotationFromEuler(euler);
+      const u = new THREE.Vector3(0,1,0);
+      return u.applyMatrix4(m).normalize();
+    }
+
+    // Main loop
+    let last = performance.now();
+    function animate(now){
+      const dt = Math.min((now - last)/1000, 0.05);
+      last = now;
+
+      // Read inputs
+      const pitchInput = (key['KeyS']?1:0) - (key['KeyW']?1:0);
+      const rollInput = (key['KeyD']?1:0) - (key['KeyA']?1:0);
+      const yawInput = (key['KeyE']?1:0) - (key['KeyQ']?1:0);
+      if(key['ArrowUp']) state.throttle = Math.min(1, state.throttle + dt*0.35);
+      if(key['ArrowDown']) state.throttle = Math.max(0, state.throttle - dt*0.35);
+
+      // small angular damping
+      state.angularVelocity.multiplyScalar(0.98);
+
+      // Apply control torques (toy values)
+      const pitchTorque = pitchInput * 0.85;
+      const rollTorque  = rollInput * 0.9;
+      const yawTorque   = yawInput * 0.15;
+
+      // Update angular velocity
+      state.angularVelocity.x += pitchTorque * dt;
+      state.angularVelocity.z += rollTorque * dt;
+      state.angularVelocity.y += yawTorque * dt;
+
+      // Integrate rotation
+      state.rotation.x += state.angularVelocity.x * dt;
+      state.rotation.y += state.angularVelocity.y * dt;
+      state.rotation.z += state.angularVelocity.z * dt;
+
+      // Compute forward speed (magnitude of velocity in forward direction)
+      const forward = localForwardVector(state.rotation);
+      const speed = state.velocity.length();
+
+      // Angle of attack approximation: angle between forward vector and velocity
+      const velDir = state.velocity.clone().normalize();
+      let aoa = 0;
+      if(state.velocity.length() > 1e-3) aoa = Math.atan2(velDir.dot(localUpVector(state.rotation)), velDir.dot(forward));
+
+      // Lift ~ 0.5 * rho * V^2 * S * Cl
+      const cl = liftCoefBase * (1 + Math.sin(aoa));
+      const liftMagnitude = 0.5 * airDensity * speed*speed * wingArea * Math.max(0, cl);
+      const lift = localUpVector(state.rotation).multiplyScalar(liftMagnitude / mass); // acceleration
+
+      // Drag ~ Cd * 0.5 * rho * V^2 * S
+      const cd = dragCoefBase * (1 + Math.abs(aoa)*2);
+      const dragMagnitude = 0.5 * airDensity * speed*speed * wingArea * cd;
+      const drag = state.velocity.clone().normalize().multiplyScalar(-dragMagnitude / mass);
+
+      // Thrust in forward direction
+      const thrust = forward.clone().multiplyScalar((state.throttle * thrustMax) / mass);
+
+      // Gravity acceleration
+      const gravAcc = gravity.clone();
+
+      // Sum accelerations
+      const acc = new THREE.Vector3();
+      acc.add(lift);
+      acc.add(drag);
+      acc.add(thrust);
+      acc.add(gravAcc);
+
+      // Integrate velocity and position
+      state.velocity.add(acc.multiplyScalar(dt));
+      state.position.add(state.velocity.clone().multiplyScalar(dt));
+
+      // Simple ground collision
+      if(state.position.y < 1){
+        state.position.y = 1;
+        if(state.velocity.y < 0) state.velocity.y = 0;
+      }
+
+      // Move planeGroup to state
+      planeGroup.position.copy(state.position);
+      planeGroup.rotation.copy(state.rotation);
+
+      // Rotate propeller visually based on throttle
+      prop.rotation.z += state.throttle * 0.6 + 0.4;
+
+      // Update camera
+      if(chaseCamera){
+        const offset = chaseOffset.clone();
+        // convert offset from local to world
+        const m = new THREE.Matrix4().makeRotationFromEuler(state.rotation);
+        offset.applyMatrix4(m);
+        const camPos = state.position.clone().add(offset);
+        camera.position.lerp(camPos, 0.12);
+        // look at a point in front of the plane
+        const lookAt = state.position.clone().add(localForwardVector(state.rotation).multiplyScalar(20));
+        camera.lookAt(lookAt);
+      }
+
+      // Update HUD
+      hud.speed.textContent = 'Speed: ' + Math.round(state.velocity.length()) + ' m/s';
+      hud.alt.textContent = 'Alt: ' + Math.round(state.position.y) + ' m';
+      hud.pitch.textContent = 'Pitch: ' + (state.rotation.x*180/Math.PI).toFixed(1) + '°';
+      hud.roll.textContent = 'Roll: ' + (state.rotation.z*180/Math.PI).toFixed(1) + '°';
+      hud.throttle.textContent = 'Throttle: ' + Math.round(state.throttle*100) + '%';
+
+      renderer.render(scene, camera);
+      requestAnimationFrame(animate);
+    }
+    requestAnimationFrame(animate);
+
+    // Resize
+    window.addEventListener('resize', ()=>{
+      camera.aspect = window.innerWidth/window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // Extras: simple free orbit camera for debugging
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.enablePan = true;
+    controls.maxDistance = 2000;
+    controls.minDistance = 5;
+    controls.update();
+
+    // Keep orbit controls from interfering (only allow when not in chase camera)
+    setInterval(()=>{ controls.enabled = !chaseCamera }, 200);
+
+    // Initial reset
+    reset();
+  </script>
+</body>
+</html>
